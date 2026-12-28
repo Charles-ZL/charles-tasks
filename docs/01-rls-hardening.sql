@@ -1,49 +1,34 @@
 -- ============================================================
--- 安全加固：把访问控制从「前端登录框」转移到「数据库 RLS」
--- ============================================================
+-- RLS 加固脚本（免改 UUID 版）
 --
--- 【当前漏洞】
---   app_state 表的 RLS 对 anon 角色开放了 select/insert/update/delete 全权限。
---   而 publishable key 就明文写在公开的 index.html 里，
---   任何人绕过前端登录框、直接 curl 接口即可读写或删除全部业务数据。
---   实测：读 200 / 写 204 / 删 204。
+-- 用法：把下方 PLACEHOLDER_UUID 替换成你的用户 UUID，
+--       整段粘进 Supabase Dashboard → SQL Editor → Run
 --
---   根因：把"登录"做在了前端，而没有做在数据层。
---
--- 【本脚本方案】
---   启用 Supabase 原生 Auth（邮箱 + 密码），密码哈希由 Supabase 保管；
---   app_state 的 RLS 只放行 authenticated 角色，并限定 auth.uid() = 指定用户；
---   前端改用真实用户 JWT 访问接口，公开仓库里不再有任何凭据。
---
--- 【执行前提】
---   1. 先在 Dashboard → Authentication → Users 手动创建用户（见第 0 步说明），
---      并记下该用户的 UUID（准备填入第 3 步）。
---   2. 执行前务必备份数据（见文件末尾）。
---
--- 【执行方式】
---   Dashboard → SQL Editor → 新建查询 → 粘贴 → Run
+-- 如果不想找 UUID：先单独执行文末的"查询 UUID"小节，
+-- 拿到结果后填回来再执行主脚本。
 -- ============================================================
 
 
 -- ------------------------------------------------------------
--- 第 0 步（手动操作，不在 SQL 里）：
---   Dashboard → Authentication → Users → Add user → Create new user
---     Email    : 填你自己的邮箱，例如 charles@example.com
---     Password : 设一个强密码（不要再用 Charles#001）
---     ☑ Auto Confirm User  （必须勾选，否则要收验证邮件才能登录）
---   创建后，把该用户的 UUID 复制下来，填入第 3 步的 AUTHORIZED_USER_UUID。
+-- 【第一步】单独执行本节，拿到你的用户 UUID
 -- ------------------------------------------------------------
+-- 结果里会有一列 user_id，把它填到下面主脚本的 PLACEHOLDER_UUID。
+-- （如果你还没在 Authentication → Users 创建用户，先去创建，
+--   必须勾选 Auto Confirm User）
+select id as user_id, email, created_at
+  from auth.users
+ order by created_at desc;
 
 
 -- ------------------------------------------------------------
--- 第 1 步：确保 RLS 已启用
+-- 【第二步】把下面这整段粘进 SQL Editor 执行
 -- ------------------------------------------------------------
+
+-- 1) 确保 RLS 已开启
 alter table public.app_state enable row level security;
 
--- ------------------------------------------------------------
--- 第 2 步：删除所有旧的宽松策略
--- ------------------------------------------------------------
--- 逐条 drop，避免命名不完全一致时残留放行规则。
+-- 2) 删除所有旧的宽松策略
+--    逐条 drop，避免命名不完全一致时残留放行规则
 drop policy if exists "Allow anon full access" on public.app_state;
 drop policy if exists "Allow all access"          on public.app_state;
 drop policy if exists "Public read"               on public.app_state;
@@ -55,53 +40,37 @@ drop policy if exists "app_state_anon_all"        on public.app_state;
 drop policy if exists "app_state_public_read"     on public.app_state;
 drop policy if exists "Allow public access"       on public.app_state;
 
--- ------------------------------------------------------------
--- 第 3 步：建立严格策略 —— 只有已登录的指定用户可以访问
--- ------------------------------------------------------------
--- 把下方 UUID 换成第 0 步创建的用户 UUID。
--- 用 auth.uid() 而非固定值，可确保只有真实登录会话能通过。
+-- 3) 建立严格策略：只有已登录的指定用户可读写
+--    ↓↓↓ 把 PLACEHOLDER_UUID 换成你的用户 UUID ↓↓↓
 create policy "app_state_authorized_user_only"
   on public.app_state
   for all
   to authenticated
   using (
-    auth.uid() = '00000000-0000-0000-0000-000000000000'::uuid
+    auth.uid() = 'PLACEHOLDER_UUID'::uuid
   )
   with check (
-    auth.uid() = '00000000-0000-0000-0000-000000000000'::uuid
+    auth.uid() = 'PLACEHOLDER_UUID'::uuid
   );
 
+
 -- ------------------------------------------------------------
--- 第 4 步：验证策略生效
+-- 【第三步】检查结果
 -- ------------------------------------------------------------
--- 4.1 确认 app_state 上不再有任何 anon 策略
-select policyname, cmd, roles, qual, with_check
+-- 预期只返回一行，且 roles = {authenticated}
+select policyname, cmd, roles, qual
   from pg_policies
  where tablename = 'app_state';
 
--- 预期：只有一行 app_state_authorized_user_only，roles = {authenticated}
---
--- 4.2 确认匿名访问已被拦截（应返回 401 或 403，而不是 200）
---     把 <KEY> 换成 publishable key，在终端执行：
---
---   curl -i -H "apikey: <KEY>" \
---        "https://wfmlhlrrxdbyhkfydvwi.supabase.co/rest/v1/app_state?id=eq.main&select=id"
---
--- 预期：HTTP 401 或 403
---
--- 4.3 确认登录后可正常访问
---     前端改造上线后，在浏览器登录并保存任务，观察 DevTools Network：
---     app_state 请求应返回 200，且请求头带 Authorization: Bearer <用户 JWT>
+-- 如果返回多行，说明还有残留的宽松策略，
+-- 把多出来的策略名补进上面的 drop 语句再执行一次。
 
 
 -- ============================================================
--- 【备份提醒 —— 务必先做】
+-- 【重要】执行前请先备份数据
 -- ============================================================
--- 免费版项目无法下载数据库备份，且数据一旦丢失无法找回。
--- 当前数据规模：66 个任务 / 11 个国家 / 237 条跟进记录。
+-- 免费版无法下载数据库备份，数据丢失无法找回。
+-- 当前数据：66 个任务 / 11 个国家 / 237 条跟进记录。
 --
--- 执行前在 Dashboard → SQL Editor 运行并导出结果：
+-- 备份方法（SQL Editor 执行后，把结果复制保存）：
 --   select jsonb_pretty(data) from public.app_state where id = 'main';
---
--- 或用 psql 直连导出：
---   pg_dump "$DATABASE_URL" --table=public.app_state > app_state_backup.sql
