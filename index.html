@@ -2749,6 +2749,7 @@ document.addEventListener('visibilitychange', () => {
 //   即便攻击者拿到 publishable key，也无法读取或篡改数据。
 //
 //   如需新增/修改用户：在 Supabase Dashboard → Authentication → Users 操作。
+//   迁移已完成，原先的前端哈希兜底逻辑已移除，源码中不再含任何口令材料。
 // ============================================================
 const AUTH_SESSION_KEY = 'work_task_manager_auth';
 
@@ -2794,45 +2795,6 @@ async function verifyToken(token) {
   try { return await res.json(); } catch (e) { return null; }
 }
 
-// ---------- 过渡期本地兜底校验 ----------
-// 仅用于：尚未在 Supabase Dashboard 创建 Auth 用户时，仍可用旧凭据进入。
-// 安全性说明：
-//   这是纯前端校验，强度有限。完成 Auth 用户创建与 RLS 加固后，
-//   应删除本段与 verifyLocalFallback() 的调用分支。
-//   这里使用 PBKDF2 加盐派生，而非直接存储密码哈希，
-//   可避免被一次性彩虹表直接命中。
-
-const LOCAL_FALLBACK_KEY = 'work_task_manager_local_auth';
-const LOCAL_FALLBACK_MARK = 'pending-migration';
-// 期望值：口令的 PBKDF2 派生结果，不含明文口令本身。
-// 迁移到 Supabase Auth 后，连同本段一并删除。
-const LOCAL_FALLBACK_SALT = 'charles-tasks-local-fallback-v1';
-const LOCAL_FALLBACK_ITERATIONS = 120000;
-const LOCAL_FALLBACK_EXPECTED = 'a9d19e64fe42998f5e5c1af88b1526117aa2ca811608bf0768b2cba875a6b656';
-
-async function deriveFallbackKey(password) {
-  const enc = new TextEncoder();
-  const pbkdf2Key = await crypto.subtle.importKey(
-    'raw', enc.encode(password), { name: 'PBKDF2' }, false, ['deriveBits']
-  );
-  const bits = await crypto.subtle.deriveBits(
-    { name: 'PBKDF2', salt: enc.encode(LOCAL_FALLBACK_SALT), iterations: LOCAL_FALLBACK_ITERATIONS, hash: 'SHA-256' },
-    pbkdf2Key, 256
-  );
-  return Array.from(new Uint8Array(bits)).map(b => b.toString(16).padStart(2, '0')).join('');
-}
-
-// 校验用户名与口令。过渡期内兼容旧的用户名格式。
-async function verifyLocalFallback(username, password) {
-  if (!username || username.toLowerCase() !== 'charles') return false;
-  try {
-    const derived = await deriveFallbackKey(password);
-    return derived === LOCAL_FALLBACK_EXPECTED;
-  } catch (e) {
-    return false;
-  }
-}
-
 function showLogin() {
   document.getElementById('loginOverlay').hidden = false;
   document.body.classList.remove('authed');
@@ -2874,17 +2836,6 @@ document.getElementById('loginForm').addEventListener('submit', async e => {
     if (result.ok) {
       authToken = result.token;
       sessionStorage.setItem(AUTH_SESSION_KEY, result.token);
-      sessionStorage.removeItem(LOCAL_FALLBACK_KEY);
-      errBox.classList.remove('show');
-      document.getElementById('loginPass').value = '';
-      enterApp();
-      return;
-    }
-    // 回退：过渡期内尚未在 Dashboard 创建 Auth 用户时，仍可用旧凭据进入。
-    // 注意：该方式仅在前端校验，安全性有限，完成迁移后请移除此分支。
-    if (await verifyLocalFallback(user, pass)) {
-      sessionStorage.setItem(AUTH_SESSION_KEY, 'local:' + LOCAL_FALLBACK_MARK);
-      sessionStorage.removeItem(LOCAL_FALLBACK_KEY);
       errBox.classList.remove('show');
       document.getElementById('loginPass').value = '';
       enterApp();
@@ -2906,11 +2857,6 @@ document.getElementById('loginForm').addEventListener('submit', async e => {
 (async function bootstrapAuth() {
   const saved = sessionStorage.getItem(AUTH_SESSION_KEY);
   if (!saved) { showLogin(); return; }
-  // 过渡期本地兜底模式：直接放行
-  if (saved === 'local:' + LOCAL_FALLBACK_MARK) {
-    enterApp();
-    return;
-  }
   const user = await verifyToken(saved);
   if (user) {
     authToken = saved;
