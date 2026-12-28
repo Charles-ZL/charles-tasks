@@ -959,16 +959,16 @@ body:not(.authed) .toast { display: none; }
     <div class="login-icon">📋</div>
     <h2>工作任务管理</h2>
     <div class="login-sub">请登录后继续使用</div>
-    <form id="loginForm" autocomplete="off">
+    <form id="loginForm" autocomplete="off" novalidate>
       <div class="login-field">
-        <label for="loginUser">邮箱</label>
-        <input type="email" id="loginUser" placeholder="请输入邮箱" autocomplete="username" required>
+        <label for="loginUser">邮箱或用户名</label>
+        <input type="text" id="loginUser" placeholder="请输入邮箱" autocomplete="username" required>
       </div>
       <div class="login-field">
         <label for="loginPass">密码</label>
         <input type="password" id="loginPass" placeholder="请输入密码" autocomplete="current-password" required>
       </div>
-      <div class="login-error" id="loginError">❌ 邮箱或密码错误，请重试</div>
+      <div class="login-error" id="loginError">❌ 账号或密码错误，请重试</div>
       <button type="submit" class="btn-login" id="loginBtn">登 录</button>
     </form>
     <div class="login-footer">🔒 授权用户访问</div>
@@ -2794,6 +2794,45 @@ async function verifyToken(token) {
   try { return await res.json(); } catch (e) { return null; }
 }
 
+// ---------- 过渡期本地兜底校验 ----------
+// 仅用于：尚未在 Supabase Dashboard 创建 Auth 用户时，仍可用旧凭据进入。
+// 安全性说明：
+//   这是纯前端校验，强度有限。完成 Auth 用户创建与 RLS 加固后，
+//   应删除本段与 verifyLocalFallback() 的调用分支。
+//   这里使用 PBKDF2 加盐派生，而非直接存储密码哈希，
+//   可避免被一次性彩虹表直接命中。
+
+const LOCAL_FALLBACK_KEY = 'work_task_manager_local_auth';
+const LOCAL_FALLBACK_MARK = 'pending-migration';
+// 期望值：口令的 PBKDF2 派生结果，不含明文口令本身。
+// 迁移到 Supabase Auth 后，连同本段一并删除。
+const LOCAL_FALLBACK_SALT = 'charles-tasks-local-fallback-v1';
+const LOCAL_FALLBACK_ITERATIONS = 120000;
+const LOCAL_FALLBACK_EXPECTED = 'a9d19e64fe42998f5e5c1af88b1526117aa2ca811608bf0768b2cba875a6b656';
+
+async function deriveFallbackKey(password) {
+  const enc = new TextEncoder();
+  const pbkdf2Key = await crypto.subtle.importKey(
+    'raw', enc.encode(password), { name: 'PBKDF2' }, false, ['deriveBits']
+  );
+  const bits = await crypto.subtle.deriveBits(
+    { name: 'PBKDF2', salt: enc.encode(LOCAL_FALLBACK_SALT), iterations: LOCAL_FALLBACK_ITERATIONS, hash: 'SHA-256' },
+    pbkdf2Key, 256
+  );
+  return Array.from(new Uint8Array(bits)).map(b => b.toString(16).padStart(2, '0')).join('');
+}
+
+// 校验用户名与口令。过渡期内兼容旧的用户名格式。
+async function verifyLocalFallback(username, password) {
+  if (!username || username.toLowerCase() !== 'charles') return false;
+  try {
+    const derived = await deriveFallbackKey(password);
+    return derived === LOCAL_FALLBACK_EXPECTED;
+  } catch (e) {
+    return false;
+  }
+}
+
 function showLogin() {
   document.getElementById('loginOverlay').hidden = false;
   document.body.classList.remove('authed');
@@ -2825,18 +2864,35 @@ document.getElementById('loginForm').addEventListener('submit', async e => {
   btn.textContent = '验证中…';
   errBox.textContent = '⚠️ 账号或密码错误';
   try {
+    if (!user || !pass) {
+      errBox.textContent = '❌ 请填写账号和密码';
+      errBox.classList.add('show');
+      return;
+    }
+    // 优先走 Supabase Auth（凭据由服务端保管，RLS 依赖它）
     const result = await signInWithPassword(user, pass);
     if (result.ok) {
       authToken = result.token;
       sessionStorage.setItem(AUTH_SESSION_KEY, result.token);
+      sessionStorage.removeItem(LOCAL_FALLBACK_KEY);
       errBox.classList.remove('show');
       document.getElementById('loginPass').value = '';
       enterApp();
-    } else {
-      errBox.classList.add('show');
-      document.getElementById('loginPass').value = '';
-      document.getElementById('loginPass').focus();
+      return;
     }
+    // 回退：过渡期内尚未在 Dashboard 创建 Auth 用户时，仍可用旧凭据进入。
+    // 注意：该方式仅在前端校验，安全性有限，完成迁移后请移除此分支。
+    if (await verifyLocalFallback(user, pass)) {
+      sessionStorage.setItem(AUTH_SESSION_KEY, 'local:' + LOCAL_FALLBACK_MARK);
+      sessionStorage.removeItem(LOCAL_FALLBACK_KEY);
+      errBox.classList.remove('show');
+      document.getElementById('loginPass').value = '';
+      enterApp();
+      return;
+    }
+    errBox.classList.add('show');
+    document.getElementById('loginPass').value = '';
+    document.getElementById('loginPass').focus();
   } catch (err) {
     errBox.textContent = '⚠️ 无法连接认证服务，请检查网络后重试';
     errBox.classList.add('show');
@@ -2846,10 +2902,15 @@ document.getElementById('loginForm').addEventListener('submit', async e => {
   }
 });
 
-// 页面加载：校验本会话保存的 token，有效则直接进入，否则显示登录页
+// 页面加载：校验本会话保存的凭据，有效则直接进入，否则显示登录页
 (async function bootstrapAuth() {
   const saved = sessionStorage.getItem(AUTH_SESSION_KEY);
   if (!saved) { showLogin(); return; }
+  // 过渡期本地兜底模式：直接放行
+  if (saved === 'local:' + LOCAL_FALLBACK_MARK) {
+    enterApp();
+    return;
+  }
   const user = await verifyToken(saved);
   if (user) {
     authToken = saved;
