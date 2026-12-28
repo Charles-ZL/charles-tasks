@@ -121,6 +121,40 @@ body {
 .sync-status.error .sync-dot { background: #f87171; animation: none; }
 .sync-status.error { background: rgba(248, 113, 113, 0.3); cursor: pointer; }
 .sync-status.offline .sync-dot { background: #cbd5e1; animation: none; }
+.sync-status.warn .sync-dot { background: var(--warning); animation: none; }
+.sync-status.warn { background: rgba(245, 158, 11, 0.28); cursor: pointer; }
+
+/* ========== 同步诊断面板 ========== */
+.diag-meta {
+  font-size: 12px;
+  color: var(--text-secondary);
+  background: #f8fafc;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 9px 11px;
+  line-height: 1.7;
+  word-break: break-all;
+}
+.diag-meta:empty { display: none; }
+.diag-desc {
+  font-size: 13px;
+  color: var(--text);
+  line-height: 1.7;
+}
+.diag-section {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-secondary);
+  letter-spacing: .3px;
+}
+.diag-steps {
+  margin: 0;
+  padding-left: 20px;
+  font-size: 13px;
+  color: var(--text-secondary);
+  line-height: 1.85;
+}
+.diag-steps li { margin-bottom: 2px; }
 
 .btn-refresh {
   background: rgba(255,255,255,0.15);
@@ -1151,6 +1185,26 @@ body:not(.authed) .toast { display: none; }
   </div>
 </div>
 
+<!-- 同步诊断面板 -->
+<div class="modal-overlay" id="diagModal" hidden>
+  <div class="modal">
+    <div class="modal-header">
+      <h3 id="diagTitle">🔍 连接诊断</h3>
+      <button class="modal-close" onclick="closeDiagnosticPanel()">✕</button>
+    </div>
+    <div class="modal-body">
+      <div id="diagStatus" class="diag-meta"></div>
+      <div id="diagBody" class="diag-desc"></div>
+      <div class="diag-section">排查步骤</div>
+      <ol id="diagSteps" class="diag-steps"></ol>
+    </div>
+    <div class="modal-footer">
+      <button class="btn btn-outline" onclick="closeDiagnosticPanel()">关闭</button>
+      <button class="btn btn-primary" onclick="closeDiagnosticPanel(); refreshFromServer();">🔄 重试连接</button>
+    </div>
+  </div>
+</div>
+
 <script>
 // ============================================================
 // 数据层：云端同步（API）+ localStorage 离线兜底
@@ -1191,12 +1245,29 @@ const SB_HEADERS = {
 const STATE_URL = SUPABASE_URL + '/rest/v1/app_state';
 
 // 读取数据；since >= 0 时做增量判断（内容无变化返回 unchanged:true）
+// 失败时抛出携带 status 与响应体的错误，便于上层做精确分类
 async function apiGet(since = -1) {
-  const res = await fetch(`${STATE_URL}?id=eq.main&select=data`, {
-    headers: SB_HEADERS,
-    cache: 'no-store'
-  });
-  if (!res.ok) throw new Error('GET failed: ' + res.status);
+  let res;
+  try {
+    res = await fetch(`${STATE_URL}?id=eq.main&select=data`, {
+      headers: SB_HEADERS,
+      cache: 'no-store'
+    });
+  } catch (e) {
+    // 网络层失败：连响应都没拿到，用 DNS 探测区分「域名不存在」与「断网」
+    const dns = await probeDns();
+    const err = new Error(e && e.message ? e.message : '网络请求失败');
+    err.noResponse = true;
+    err.dnsProbe = dns;
+    throw err;
+  }
+  if (!res.ok) {
+    const bodyText = await res.text().catch(() => '');
+    const err = new Error(`GET failed: ${res.status}`);
+    err.response = res;
+    err.bodyText = bodyText;
+    throw err;
+  }
   const rows = await res.json();
   if (!rows.length) {
     // 表为空：视为全新状态
@@ -1213,35 +1284,232 @@ async function apiGet(since = -1) {
 // 保存数据：先更新 id='main' 行，不存在则插入（不依赖主键/时间戳列）
 async function apiPut(payload) {
   // 1) 尝试更新已有行
-  let res = await fetch(`${STATE_URL}?id=eq.main`, {
-    method: 'PATCH',
-    headers: {
-      ...SB_HEADERS,
-      'Content-Type': 'application/json',
-      'Prefer': 'return=representation'
-    },
-    body: JSON.stringify({ data: payload })
-  });
+  let res;
+  try {
+    res = await fetch(`${STATE_URL}?id=eq.main`, {
+      method: 'PATCH',
+      headers: {
+        ...SB_HEADERS,
+        'Content-Type': 'application/json',
+        'Prefer': 'return=representation'
+      },
+      body: JSON.stringify({ data: payload })
+    });
+  } catch (e) {
+    const dns = await probeDns();
+    const err = new Error(e && e.message ? e.message : '网络请求失败');
+    err.noResponse = true;
+    err.dnsProbe = dns;
+    throw err;
+  }
   if (res.ok) {
     const rows = await res.json().catch(() => []);
     if (Array.isArray(rows) && rows.length) {
       lastSnapshot = stableJson(payload);
       return { ok: true, lastModified: Date.now() };
     }
+  } else if (res.status !== 404) {
+    // 非 404 说明是真实错误（401/403/5xx 等），直接抛出并带上响应体
+    const bodyText = await res.text().catch(() => '');
+    const err = new Error(`PUT failed: ${res.status}`);
+    err.response = res;
+    err.bodyText = bodyText;
+    throw err;
   }
   // 2) 行不存在 → 插入新行
-  res = await fetch(STATE_URL, {
-    method: 'POST',
-    headers: {
-      ...SB_HEADERS,
-      'Content-Type': 'application/json',
-      'Prefer': 'return=representation'
-    },
-    body: JSON.stringify({ id: 'main', data: payload })
-  });
-  if (!res.ok) throw new Error('PUT failed: ' + res.status);
+  try {
+    res = await fetch(STATE_URL, {
+      method: 'POST',
+      headers: {
+        ...SB_HEADERS,
+        'Content-Type': 'application/json',
+        'Prefer': 'return=representation'
+      },
+      body: JSON.stringify({ id: 'main', data: payload })
+    });
+  } catch (e) {
+    const dns = await probeDns();
+    const err = new Error(e && e.message ? e.message : '网络请求失败');
+    err.noResponse = true;
+    err.dnsProbe = dns;
+    throw err;
+  }
+  if (!res.ok) {
+    const bodyText = await res.text().catch(() => '');
+    const err = new Error(`PUT failed: ${res.status}`);
+    err.response = res;
+    err.bodyText = bodyText;
+    throw err;
+  }
   lastSnapshot = stableJson(payload);
   return { ok: true, lastModified: Date.now() };
+}
+
+// ---------- 错误分类与诊断 ----------
+// 统一把各种底层异常翻译成「可执行」的诊断结论，而不是笼统的"连接失败"。
+
+const ERROR_KINDS = {
+  DNS: 'dns',            // 域名无法解析（项目被暂停/删除/地址写错）
+  PAUSED: 'paused',      // Supabase 项目处于 Paused 状态
+  AUTH: 'auth',          // 密钥无效 / 权限不足（401/403）
+  NOT_FOUND: 'notfound', // 表或接口不存在（404）
+  SCHEMA: 'schema',      // PostgREST 报错：表结构不符
+  RATE: 'rate',          // 频率限制
+  SERVER: 'server',      // 服务端 5xx
+  NETWORK: 'network',    // 浏览器网络层失败（断网 / 代理拦截 / CORS）
+  UNKNOWN: 'unknown'
+};
+
+// 各错误类型对应的排查指引，直接展示给用户
+const ERROR_GUIDES = {
+  dns: {
+    title: '域名无法解析',
+    hint: '服务器地址在 DNS 层面就不存在，请求根本没有发出去。',
+    steps: [
+      '登录 Supabase Dashboard 确认项目 wfmlhlrrxdbyhkfydvwi 是否存在',
+      '若显示 Paused，点击 Restore / Unpause 唤醒项目',
+      '若项目已被删除，需新建项目并更新页面中的 SUPABASE_URL / SUPABASE_KEY'
+    ]
+  },
+  paused: {
+    title: 'Supabase 项目已暂停',
+    hint: '项目处于 Paused 状态，平台会暂时移除其 DNS 记录，因此表现为"连不上"。',
+    steps: [
+      '登录 Supabase Dashboard 打开该项目',
+      '点击 Restore / Unpause 恢复项目',
+      '等待 DNS 记录重新生效（通常 1-2 分钟）后点击右上角 🔄 重试'
+    ]
+  },
+  auth: {
+    title: '密钥无效或权限不足',
+    hint: '服务器已连通，但拒绝了本次请求的凭证。',
+    steps: [
+      '在 Supabase Dashboard → Project Settings → API 中重新获取 publishable key',
+      '确认 app_state 表已为 anon 角色开启 select / insert / update 权限（RLS Policy）',
+      '替换页面中的 SUPABASE_KEY 后重试'
+    ]
+  },
+  notfound: {
+    title: '接口或数据表不存在',
+    hint: '服务器返回 404，路径或表名对不上。',
+    steps: [
+      '确认 app_state 表已在 public schema 下创建',
+      '确认表中存在 id (text) 与 data (jsonb) 两列',
+      '若表名不同，需同步修改页面中的 STATE_URL'
+    ]
+  },
+  schema: {
+    title: '数据结构不匹配',
+    hint: 'PostgREST 拒绝了查询，通常是表结构与查询语句不符。',
+    steps: [
+      '检查 app_state 表是否包含 id 与 data 两列',
+      'data 列类型应为 jsonb',
+      '若曾改动表结构，可在 Dashboard 的 SQL Editor 中修复后重试'
+    ]
+  },
+  rate: {
+    title: '请求过于频繁',
+    hint: '触发了频率限制，稍等片刻即可。',
+    steps: ['等待 30 秒后重试', '避免频繁连续点击刷新按钮']
+  },
+  server: {
+    title: '服务器内部错误',
+    hint: '服务端 5xx，通常是 Supabase 平台侧临时故障。',
+    steps: ['稍后重试', '查看 status.supabase.com 确认平台状态']
+  },
+  network: {
+    title: '网络请求失败',
+    hint: '浏览器没能完成这次请求，可能是断网、代理拦截或跨域被拒。',
+    steps: [
+      '检查本机网络连接与代理设置',
+      '换个网络环境（如手机热点）重试',
+      '确认浏览器控制台中该请求的报错类型'
+    ]
+  },
+  unknown: {
+    title: '未知错误',
+    hint: '发生了未能归类的错误。',
+    steps: ['打开浏览器控制台查看完整报错', '点击刷新按钮重试']
+  }
+};
+
+/**
+ * 把底层异常翻译为结构化诊断信息。
+ * @param {Error} err 捕获到的异常
+ * @param {Response} [res] 若已拿到响应则传入（用于读取状态码与响应体）
+ * @param {string} [bodyText] 响应体文本
+ * @returns {{kind:string,title:string,hint:string,steps:string[],status:string,detail:string}}
+ */
+function classifyError(err, res, bodyText) {
+  const status = res ? String(res.status) : '';
+  let kind = ERROR_KINDS.UNKNOWN;
+  let detail = err && err.message ? err.message : String(err);
+
+  if (res) {
+    if (res.status === 401 || res.status === 403) kind = ERROR_KINDS.AUTH;
+    else if (res.status === 404) kind = ERROR_KINDS.NOT_FOUND;
+    else if (res.status === 429) kind = ERROR_KINDS.RATE;
+    else if (res.status === 540) kind = ERROR_KINDS.PAUSED;
+    else if (res.status >= 500) kind = ERROR_KINDS.SERVER;
+    else if (res.status >= 400) kind = ERROR_KINDS.UNKNOWN;
+    // PostgREST 错误码优先判断
+    if (bodyText && bodyText.includes('PGRST')) {
+      if (bodyText.includes('PGRST205')) kind = ERROR_KINDS.NOT_FOUND;
+      else if (bodyText.includes('PGRST202') || bodyText.includes('PGRST203')) kind = ERROR_KINDS.SCHEMA;
+    }
+  } else {
+    // 没有拿到响应 = 请求根本没到达服务器
+    // 浏览器对「DNS 失败 / 断网 / CORS 被拒」统一抛 TypeError: Failed to fetch
+    // 注意：跨 iframe/realm 时 instanceof 可能失效，因此同时按名称与消息判断
+    const isTypeError = !!(err && (err.name === 'TypeError' || err instanceof TypeError));
+    const isFetchFailure = !!err && /failed to fetch|networkerror|load failed/i.test(detail);
+    if (isFetchFailure && (isTypeError || !err)) {
+      kind = ERROR_KINDS.NETWORK;
+    }
+  }
+
+  const guide = ERROR_GUIDES[kind] || ERROR_GUIDES.unknown;
+  return {
+    kind,
+    title: guide.title,
+    hint: guide.hint,
+    steps: guide.steps,
+    status: status,
+    detail: detail
+  };
+}
+
+/**
+ * 用 DNS over HTTPS 探测后端域名是否可解析。
+ * dns.google 与 cloudflare-dns.com 均返回 Access-Control-Allow-Origin: *，可在浏览器内直接调用。
+ * 这是区分「域名不存在」与「网络断连」最可靠的浏览器内手段。
+ */
+async function probeDns() {
+  const host = SUPABASE_URL.replace(/^https?:\/\//, '').replace(/\/.*$/, '');
+  const resolvers = [
+    { name: 'Google DNS', url: 'https://dns.google/resolve?name=' },
+    { name: 'Cloudflare DNS', url: 'https://cloudflare-dns.com/dns-query?name=' }
+  ];
+  for (const r of resolvers) {
+    try {
+      const res = await fetch(r.url + encodeURIComponent(host) + '&type=A', {
+        headers: { 'accept': 'application/dns-json' },
+        cache: 'no-store'
+      });
+      if (!res.ok) continue;
+      const data = await res.json();
+      // Status 0 = 解析成功；Status 3 = NXDOMAIN（域名不存在）
+      if (data.Status === 0) {
+        return { ok: true, resolver: r.name, host: host };
+      }
+      if (data.Status === 3) {
+        return { ok: false, nxdomain: true, resolver: r.name, host: host };
+      }
+    } catch (e) {
+      // 解析器本身不可用（如被墙），继续尝试下一个
+    }
+  }
+  return null; // 无法判定
 }
 
 // ---------- localStorage 缓存 ----------
@@ -1257,23 +1525,94 @@ function writeLocalCache() {
 }
 
 // ---------- 同步状态 UI ----------
+let lastDiagnostic = null; // 最近一次诊断结果，供详情面板展示
+
 function setSyncStatus(status, text) {
   currentSyncStatus = status;
   const el = document.getElementById('syncStatus');
   const t = document.getElementById('syncText');
-  el.className = 'sync-status ' + (status === 'ok' ? 'ok' : status === 'error' ? 'error' : status === 'offline' ? 'offline' : '');
+  el.className = 'sync-status ' + (status === 'ok' ? 'ok' : status === 'error' ? 'error' : status === 'offline' ? 'offline' : status === 'warn' ? 'warn' : '');
   const labels = {
     connecting: '连接中…',
     syncing: '同步中…',
     ok: '已同步',
-    error: '同步失败，点击重试',
-    offline: '离线模式'
-  };
-  t.textContent = text || labels[status] || status;
+    error: '同步失败，点击查看原因',
+    offline: '离线模式',
+    warn: '连接异常，点击查看原因'
+  };  t.textContent = text || labels[status] || status;
+}
+
+// 打开诊断详情面板
+function showDiagnosticPanel(diag) {
+  lastDiagnostic = diag;
+  const overlay = document.getElementById('diagModal');
+  if (!overlay) return;
+
+  const titleEl = document.getElementById('diagTitle');
+  const bodyEl = document.getElementById('diagBody');
+  const stepsEl = document.getElementById('diagSteps');
+  const statusEl = document.getElementById('diagStatus');
+
+  titleEl.textContent = '🔍 ' + diag.title;
+
+  // 状态码 / DNS 探测等元信息
+  const meta = [];
+  if (diag.status) meta.push('HTTP 状态码：' + diag.status);
+  if (diag.dnsProbe) {
+    if (diag.dnsProbe.nxdomain) meta.push('DNS 探测：域名不存在（NXDOMAIN）');
+    else if (diag.dnsProbe.ok) meta.push('DNS 探测：解析正常（' + diag.dnsProbe.resolver + '）');
+    else meta.push('DNS 探测：无法完成（解析器不可达）');
+  }
+  if (diag.detail) meta.push('原始信息：' + diag.detail);
+  statusEl.textContent = meta.join('  |  ');
+  statusEl.style.display = meta.length ? 'block' : 'none';
+
+  bodyEl.textContent = diag.hint;
+
+  // 排查步骤
+  stepsEl.innerHTML = '';
+  (diag.steps || []).forEach(s => {
+    const li = document.createElement('li');
+    li.textContent = s;
+    stepsEl.appendChild(li);
+  });
+
+  overlay.hidden = false;
+}
+
+function closeDiagnosticPanel() {
+  const overlay = document.getElementById('diagModal');
+  if (overlay) overlay.hidden = true;
+}
+
+// 把异常统一走「分类 → 展示」流程
+function handleSyncError(err, context) {
+  const diag = classifyError(err, err && err.response, err && err.bodyText);
+
+  // 带上 DNS 探测结果，供诊断面板展示
+  diag.dnsProbe = (err && err.dnsProbe) || null;
+
+  // 网络层失败时，用 DNS 探测结果把「域名不存在」与「断网」区分开
+  if (err && err.noResponse && err.dnsProbe && err.dnsProbe.nxdomain) {
+    diag.kind = ERROR_KINDS.DNS;
+    diag.title = ERROR_GUIDES.dns.title;
+    diag.hint = ERROR_GUIDES.dns.hint;
+    diag.steps = ERROR_GUIDES.dns.steps;
+  }
+
+  console.error('[Sync Error]', context, diag, err);
+  lastDiagnostic = diag;
+  return diag;
 }
 
 function handleSyncStatusClick() {
-  if (currentSyncStatus === 'error') doCloudSave(true);
+  if (currentSyncStatus === 'error' || currentSyncStatus === 'warn' || currentSyncStatus === 'offline') {
+    if (lastDiagnostic) {
+      showDiagnosticPanel(lastDiagnostic);
+    } else {
+      refreshFromServer();
+    }
+  }
 }
 
 // ---------- 保存（所有写操作都调用这个）----------
@@ -1294,8 +1633,11 @@ async function doCloudSave(isRetry = false) {
     lastModified = result.lastModified;
     setSyncStatus('ok');
   } catch (e) {
-    console.error('Cloud save failed:', e);
-    setSyncStatus('error');
+    const diag = handleSyncError(e, 'save');
+    // 网络层不可达：本地数据仍完整可用，用 warn（黄）提示"未同步"而非 error（红）
+    const isNetworkLevel = diag.kind === ERROR_KINDS.NETWORK || diag.kind === ERROR_KINDS.DNS;
+    setSyncStatus(isNetworkLevel ? 'warn' : 'error', diag.title);
+    showToast('⚠️ ' + diag.title + '，数据暂存本机');
   }
 }
 
@@ -1313,10 +1655,15 @@ async function refreshFromServer() {
       renderAll();
       setSyncStatus('ok');
       showToast('✅ 已从云端刷新');
+    } else {
+      setSyncStatus('ok');
+      showToast('✅ 云端暂无数据');
     }
   } catch (e) {
-    setSyncStatus('error');
-    showToast('⚠️ 刷新失败，请检查网络');
+    const diag = handleSyncError(e, 'refresh');
+    const isNetworkLevel = diag.kind === ERROR_KINDS.NETWORK || diag.kind === ERROR_KINDS.DNS;
+    setSyncStatus(isNetworkLevel ? 'warn' : 'error', diag.title);
+    showDiagnosticPanel(diag); // 刷新失败时直接展开诊断，便于定位
   } finally {
     btn.classList.remove('spinning');
   }
@@ -1338,7 +1685,15 @@ function startPolling() {
         setSyncStatus('ok');
         showToast('🔄 已同步来自其他设备的更新');
       }
-    } catch (e) { /* 静默，下次轮询再试 */ }
+    } catch (e) {
+      // 轮询失败静默处理，但记录诊断结果，方便用户点击状态栏查看
+      // 仅在状态已正常时才降级，避免覆盖正在进行的错误提示
+      if (currentSyncStatus === 'ok') {
+        const diag = handleSyncError(e, 'poll');
+        const isNetworkLevel = diag.kind === ERROR_KINDS.NETWORK || diag.kind === ERROR_KINDS.DNS;
+        setSyncStatus(isNetworkLevel ? 'warn' : 'error', diag.title);
+      }
+    }
   }, POLL_INTERVAL);
 }
 
@@ -2322,14 +2677,17 @@ async function init() {
     writeLocalCache();
     setSyncStatus('ok');
   } catch (e) {
-    // 离线兜底：用本地缓存
+    // 连接失败：分类出真实原因，并保留本地缓存可用
+    const diag = handleSyncError(e, 'init');
     const cached = readLocalCache();
     if (cached) {
       state = { ...state, ...cached };
       normalizeData(false); // 仅本地转换，恢复在线后随下次保存上传
     }
-    setSyncStatus('offline');
-    showToast('⚠️ 无法连接服务器，当前为离线模式，数据暂存本机');
+    const isNetworkLevel = diag.kind === ERROR_KINDS.NETWORK || diag.kind === ERROR_KINDS.DNS;
+    setSyncStatus(isNetworkLevel ? 'warn' : 'error', diag.title);
+    // 首次进入即失败，直接展开诊断面板，让用户立刻看到根因与处理步骤
+    showDiagnosticPanel(diag);
   }
 
   populateFilterMembers();
