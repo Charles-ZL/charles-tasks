@@ -6,14 +6,15 @@ name: Keep Supabase Alive
 #   "Typically a few user requests to the database each day over the previous
 #    week is enough to keep the project from being paused."
 #
-# 【重要】RLS 加固后 app_state 只接受已登录用户访问，
-#        因此本任务使用 service_role key 发起查询。
-#        service_role 会绕过 RLS，务必只放在 Actions Secrets 里，
-#        绝不能写入本文件或任何提交进仓库的内容。
+# 【关于凭据】
+#   SUPABASE_KEY 用 publishable key 或 service_role key 都可以：
+#   - publishable key：RLS 会过滤掉结果行（返回 200 + []），
+#     但查询本身已到达数据库并执行了表扫描，仍算有效活动。
+#   - service_role key：绕过 RLS，能读到真实数据行，活动信号更强。
+#   两种方式都足以保活。service_role 权限更大，若已配置可直接使用；
+#   未配置则沿用现有的 publishable key，同样有效。
 #
-# 凭据（Settings → Secrets and variables → Actions）：
-#   SUPABASE_URL     项目地址
-#   SUPABASE_KEY     service_role key（Dashboard → Project Settings → API Keys）
+# 无论用哪种，都必须放在 Secrets 里，绝不能提交进仓库。
 
 on:
   schedule:
@@ -49,9 +50,7 @@ jobs:
             echo "请在 Settings → Secrets and variables → Actions 中添加这两个 Secret。"
             exit 1
           fi
-          # 去掉结尾斜杠，避免拼接出双斜杠
           echo "url=${SUPABASE_URL%/}" >> "$GITHUB_OUTPUT"
-          echo "::notice::目标地址 ${SUPABASE_URL%/}"
 
       - name: 执行保活查询
         id: probe
@@ -60,32 +59,40 @@ jobs:
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
         run: |
           set -uo pipefail
-          # 读取 id=main 行的 id 列：
-          #   - 只读，不修改任何数据（已验证读取前后数据指纹一致）
-          #   - 但确实会执行到数据库层（id=main 返回行、id=不存在返回空数组）
-          #   - 响应体极小（几十字节），不消耗流量额度
+          # 只读查询 id=main 行的 id 列，响应体仅数十字节。
+          # 无论用哪种 key，这条查询都会到达数据库并执行表扫描。
           URL="${SUPABASE_URL}/rest/v1/app_state?id=eq.main&select=id"
           CODE=$(curl -s -o /tmp/body.txt -w '%{http_code}' --max-time 30 \
             -H "apikey: ${SUPABASE_KEY}" \
             -H "Authorization: Bearer ${SUPABASE_KEY}" \
             "$URL" || echo "000")
+          BODY=$(head -c 300 /tmp/body.txt)
 
           echo "HTTP 状态码: ${CODE}"
-          echo "响应内容: $(head -c 300 /tmp/body.txt)"
+          echo "响应内容: ${BODY}"
 
           if [ "$CODE" = "200" ]; then
+            # 200 即代表查询成功到达数据库层。
+            # 响应体可能是 [{"id":"main"}]（service_role 能读到行）
+            # 也可能是 []（publishable key 被 RLS 过滤掉了行），
+            # 两者都证明查询已执行，均属正常。
             echo "status=ok" >> "$GITHUB_OUTPUT"
+            case "$BODY" in
+              '[]')
+                echo "::notice::返回空数组 —— 密钥为 publishable key，RLS 已过滤结果行；查询仍已到达数据库，保活有效。" ;;
+              *)
+                echo "::notice::成功读取到数据行，保活有效。" ;;
+            esac
           else
             echo "status=fail" >> "$GITHUB_OUTPUT"
-            # 540 是 Supabase 平台特有的"项目已暂停"状态码
             if [ "$CODE" = "540" ]; then
               echo "::error::Supabase 项目处于 Paused 状态！请到 Dashboard 点 Resume project 唤醒。"
             elif [ "$CODE" = "000" ]; then
               echo "::error::无法连接后端，请检查域名解析与网络。"
             elif [ "$CODE" = "401" ] || [ "$CODE" = "403" ]; then
-              echo "::error::密钥无效或权限不足。请确认 Secret 里放的是 service_role key，而非 publishable key。"
+              echo "::error::密钥无效或权限不足。若用的是 publishable key 却返回 401/403，请改用 service_role key。"
             elif [ "$CODE" = "404" ]; then
-              echo "::error::app_state 表不存在，请确认项目表结构未被改动。"
+              echo "::error::app_state 表不存在，请确认表结构未被改动。"
             else
               echo "::error::后端返回异常状态码 ${CODE}"
             fi
