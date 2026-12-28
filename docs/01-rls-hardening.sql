@@ -1,34 +1,30 @@
 -- ============================================================
--- RLS 加固脚本（免改 UUID 版）
+-- RLS 加固脚本（只需填邮箱版）
 --
--- 用法：把下方 PLACEHOLDER_UUID 替换成你的用户 UUID，
---       整段粘进 Supabase Dashboard → SQL Editor → Run
+-- 整段复制粘贴到 Supabase Dashboard → SQL Editor → Run
 --
--- 如果不想找 UUID：先单独执行文末的"查询 UUID"小节，
--- 拿到结果后填回来再执行主脚本。
+-- 唯一需要你修改的地方：把 YOUR_EMAIL 替换成你自己的邮箱，
+-- 出现两次（下面标了 <<< 改这里）。
 -- ============================================================
 
 
 -- ------------------------------------------------------------
--- 【第一步】单独执行本节，拿到你的用户 UUID
+-- 第 1 段：备份数据（建议先单独跑一次，把结果复制保存）
 -- ------------------------------------------------------------
--- 结果里会有一列 user_id，把它填到下面主脚本的 PLACEHOLDER_UUID。
--- （如果你还没在 Authentication → Users 创建用户，先去创建，
---   必须勾选 Auto Confirm User）
-select id as user_id, email, created_at
-  from auth.users
- order by created_at desc;
+-- 免费版无法下载数据库备份，数据丢了找不回。
+-- 当前数据：66 个任务 / 11 个国家 / 237 条跟进记录。
+select jsonb_pretty(data) from public.app_state where id = 'main';
 
 
 -- ------------------------------------------------------------
--- 【第二步】把下面这整段粘进 SQL Editor 执行
+-- 第 2 段：执行加固（真正生效的部分）
 -- ------------------------------------------------------------
 
--- 1) 确保 RLS 已开启
+-- 2.1 确认 RLS 已开启
 alter table public.app_state enable row level security;
 
--- 2) 删除所有旧的宽松策略
---    逐条 drop，避免命名不完全一致时残留放行规则
+-- 2.2 删除所有旧的宽松策略
+--     逐条 drop，避免命名不完全一致时残留放行规则
 drop policy if exists "Allow anon full access" on public.app_state;
 drop policy if exists "Allow all access"          on public.app_state;
 drop policy if exists "Public read"               on public.app_state;
@@ -39,38 +35,34 @@ drop policy if exists "Allow anon delete"         on public.app_state;
 drop policy if exists "app_state_anon_all"        on public.app_state;
 drop policy if exists "app_state_public_read"     on public.app_state;
 drop policy if exists "Allow public access"       on public.app_state;
+drop policy if exists "app_state_authorized_user_only" on public.app_state;
 
--- 3) 建立严格策略：只有已登录的指定用户可读写
---    ↓↓↓ 把 PLACEHOLDER_UUID 换成你的用户 UUID ↓↓↓
+-- 2.3 建立严格策略
+--     判定逻辑：请求必须来自已登录用户，且该用户的邮箱
+--     与你下面填写的邮箱完全一致。
+--     auth.jwt() 读取的是当前请求携带的 JWT 声明，
+--     攻击者伪造不了 —— 网关会校验签名。
+--
+--     <<< 改这里：把 YOUR_EMAIL 换成你的邮箱 >>> ↓↓↓
 create policy "app_state_authorized_user_only"
   on public.app_state
   for all
   to authenticated
   using (
-    auth.uid() = 'PLACEHOLDER_UUID'::uuid
+    (auth.jwt() ->> 'email') = 'YOUR_EMAIL'
   )
   with check (
-    auth.uid() = 'PLACEHOLDER_UUID'::uuid
+    (auth.jwt() ->> 'email') = 'YOUR_EMAIL'
   );
 
 
 -- ------------------------------------------------------------
--- 【第三步】检查结果
+-- 第 3 段：验证（跑完看结果）
 -- ------------------------------------------------------------
--- 预期只返回一行，且 roles = {authenticated}
+-- 预期只返回一行，roles 里是 authenticated
 select policyname, cmd, roles, qual
   from pg_policies
  where tablename = 'app_state';
 
--- 如果返回多行，说明还有残留的宽松策略，
--- 把多出来的策略名补进上面的 drop 语句再执行一次。
-
-
--- ============================================================
--- 【重要】执行前请先备份数据
--- ============================================================
--- 免费版无法下载数据库备份，数据丢失无法找回。
--- 当前数据：66 个任务 / 11 个国家 / 237 条跟进记录。
---
--- 备份方法（SQL Editor 执行后，把结果复制保存）：
---   select jsonb_pretty(data) from public.app_state where id = 'main';
+-- 如果返回多行，说明有残留策略，
+-- 把多出来的 policyname 补进 2.2 的 drop 语句，重跑第 2 段。
