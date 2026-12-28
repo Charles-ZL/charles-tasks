@@ -961,14 +961,14 @@ body:not(.authed) .toast { display: none; }
     <div class="login-sub">请登录后继续使用</div>
     <form id="loginForm" autocomplete="off">
       <div class="login-field">
-        <label for="loginUser">用户名</label>
-        <input type="text" id="loginUser" placeholder="请输入用户名" autocomplete="username" required>
+        <label for="loginUser">邮箱</label>
+        <input type="email" id="loginUser" placeholder="请输入邮箱" autocomplete="username" required>
       </div>
       <div class="login-field">
         <label for="loginPass">密码</label>
         <input type="password" id="loginPass" placeholder="请输入密码" autocomplete="current-password" required>
       </div>
-      <div class="login-error" id="loginError">❌ 用户名或密码错误，请重试</div>
+      <div class="login-error" id="loginError">❌ 邮箱或密码错误，请重试</div>
       <button type="submit" class="btn-login" id="loginBtn">登 录</button>
     </form>
     <div class="login-footer">🔒 授权用户访问</div>
@@ -1238,10 +1238,20 @@ let followUpTaskId = null;
 // ---------- 云端 API（Supabase）----------
 const SUPABASE_URL = 'https://wfmlhlrrxdbyhkfydvwi.supabase.co';
 const SUPABASE_KEY = 'sb_publishable_kYUKIaSPgs0lgW49ZLdOWw_TUnyrahS';
-const SB_HEADERS = {
-  'apikey': SUPABASE_KEY,
-  'Authorization': 'Bearer ' + SUPABASE_KEY
-};
+
+// 登录后由 Supabase Auth 下发的用户 JWT。
+// RLS 策略基于 auth.uid() 判定，必须用用户 token 而非 publishable key，
+// 因此所有数据请求都要带上它。声明放在这里，供 authHeaders 引用。
+let authToken = null;
+
+// 请求头：携带登录后的用户 JWT。
+function authHeaders(extra) {
+  const h = {
+    'apikey': SUPABASE_KEY,
+    'Authorization': 'Bearer ' + (authToken || SUPABASE_KEY)
+  };
+  return extra ? Object.assign(h, extra) : h;
+}
 const STATE_URL = SUPABASE_URL + '/rest/v1/app_state';
 
 // 读取数据；since >= 0 时做增量判断（内容无变化返回 unchanged:true）
@@ -1250,7 +1260,7 @@ async function apiGet(since = -1) {
   let res;
   try {
     res = await fetch(`${STATE_URL}?id=eq.main&select=data`, {
-      headers: SB_HEADERS,
+      headers: authHeaders(),
       cache: 'no-store'
     });
   } catch (e) {
@@ -1288,11 +1298,10 @@ async function apiPut(payload) {
   try {
     res = await fetch(`${STATE_URL}?id=eq.main`, {
       method: 'PATCH',
-      headers: {
-        ...SB_HEADERS,
+      headers: authHeaders({
         'Content-Type': 'application/json',
         'Prefer': 'return=representation'
-      },
+      }),
       body: JSON.stringify({ data: payload })
     });
   } catch (e) {
@@ -1320,11 +1329,10 @@ async function apiPut(payload) {
   try {
     res = await fetch(STATE_URL, {
       method: 'POST',
-      headers: {
-        ...SB_HEADERS,
+      headers: authHeaders({
         'Content-Type': 'application/json',
         'Prefer': 'return=representation'
-      },
+      }),
       body: JSON.stringify({ id: 'main', data: payload })
     });
   } catch (e) {
@@ -2727,80 +2735,63 @@ document.addEventListener('visibilitychange', () => {
 });
 
 // ============================================================
-// 登录验证（静态站点前端门禁）
-// 凭据以 SHA-256 哈希存放，避免源码中出现明文密码
-// 如需修改账号密码：重新计算哈希后替换下面两行即可
+// 登录验证（Supabase Auth + 数据库 RLS 双重门禁）
+//
+// 安全说明：
+//   早期版本把账号密码的 SHA-256 哈希硬编码在公开的 HTML 里，
+//   而 publishable key 本身就对所有人可见 —— 任何人都能反推出密码，
+//   甚至绕过登录框直接调用 REST 接口读写或删除全部业务数据。
+//
+//   现在改为：
+//   1. 凭据由 Supabase Auth 保管，前端不持有任何哈希或密码；
+//   2. 登录后换取真实用户 JWT，请求携带该 JWT；
+//   3. app_state 的 RLS 策略只放行 authenticated 且 auth.uid() 匹配的用户。
+//   即便攻击者拿到 publishable key，也无法读取或篡改数据。
+//
+//   如需新增/修改用户：在 Supabase Dashboard → Authentication → Users 操作。
 // ============================================================
-const AUTH_USER_HASH = 'c43139196d576427b9073922c4da86ff6d0ecff71d1a2c2ad9116ad2a1e8d50d'; // Charles
-const AUTH_PASS_HASH = '246a543d4564611bab13e6735d2547a47d4686733cc50224abe9ba7c16dcd549'; // Charles#001
 const AUTH_SESSION_KEY = 'work_task_manager_auth';
 
 let appInitialized = false;
 
-async function sha256(text) {
-  if (crypto && crypto.subtle) {
-    try {
-      const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
-      return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
-    } catch (e) { /* 降级到下方纯 JS 实现 */ }
-  }
-  return sha256Js(text);
+// ---------- Supabase Auth 封装 ----------
+const AUTH_BASE = SUPABASE_URL + '/auth/v1';
+
+async function authRequest(path, body, method) {
+  const res = await fetch(AUTH_BASE + path, {
+    method: method || 'POST',
+    headers: {
+      'apikey': SUPABASE_KEY,
+      'Authorization': 'Bearer ' + SUPABASE_KEY,
+      'Content-Type': 'application/json'
+    },
+    body: body ? JSON.stringify(body) : undefined
+  });
+  let data = null;
+  try { data = await res.json(); } catch (e) { /* 无响应体 */ }
+  return { ok: res.ok, status: res.status, data: data };
 }
 
-// 纯 JS SHA-256 兜底（用于非安全上下文，如 file:// 打开）
-function sha256Js(ascii) {
-  function rightRotate(v, a) { return (v >>> a) | (v << (32 - a)); }
-  const mathPow = Math.pow, maxWord = mathPow(2, 32);
-  let result = '';
-  const words = [], asciiBitLength = ascii.length * 8;
-  let hash = [], k = [], primeCounter = 0;
-  const isComposite = {};
-  for (let candidate = 2; primeCounter < 64; candidate++) {
-    if (!isComposite[candidate]) {
-      for (let i = 0; i < 313; i += candidate) isComposite[i] = candidate;
-      hash[primeCounter] = (mathPow(candidate, 0.5) * maxWord) | 0;
-      k[primeCounter++] = (mathPow(candidate, 1 / 3) * maxWord) | 0;
+// 用邮箱 + 密码登录，返回用户 JWT
+async function signInWithPassword(email, password) {
+  const res = await authRequest('/token?grant_type=password', { email: email, password: password });
+  if (!res.ok) {
+    const msg = res.data && (res.data.error_description || res.data.msg || res.data.message);
+    return { ok: false, message: msg || '登录失败' };
+  }
+  return { ok: true, token: res.data.access_token, user: res.data.user };
+}
+
+// 校验现有 token 是否仍然有效
+async function verifyToken(token) {
+  const res = await fetch(AUTH_BASE + '/user', {
+    headers: {
+      'apikey': SUPABASE_KEY,
+      'Authorization': 'Bearer ' + token
     }
-  }
-  ascii += '\x80';
-  while (ascii.length % 64 - 56) ascii += '\x00';
-  for (let i = 0; i < ascii.length; i++) {
-    const j = ascii.charCodeAt(i);
-    if (j >> 8) return ''; // 非 ASCII，需走 crypto.subtle
-    words[i >> 2] |= j << ((3 - i) % 4) * 8;
-  }
-  words[words.length] = ((asciiBitLength / maxWord) | 0);
-  words[words.length] = (asciiBitLength);
-  for (let j = 0; j < words.length;) {
-    const w = words.slice(j, j += 16);
-    const oldHash = hash;
-    hash = hash.slice(0, 8);
-    for (let i = 0; i < 64; i++) {
-      const w15 = w[i - 15], w2 = w[i - 2];
-      const a = hash[0], e = hash[4];
-      const temp1 = hash[7]
-        + (rightRotate(e, 6) ^ rightRotate(e, 11) ^ rightRotate(e, 25))
-        + ((e & hash[5]) ^ ((~e) & hash[6])) + k[i]
-        + (w[i] = (i < 16) ? w[i] : (
-            w[i - 16]
-            + (rightRotate(w15, 7) ^ rightRotate(w15, 18) ^ (w15 >>> 3))
-            + w[i - 7]
-            + (rightRotate(w2, 17) ^ rightRotate(w2, 19) ^ (w2 >>> 10))
-          ) | 0);
-      const temp2 = (rightRotate(a, 2) ^ rightRotate(a, 13) ^ rightRotate(a, 22))
-        + ((a & hash[1]) ^ (a & hash[2]) ^ (hash[1] & hash[2]));
-      hash = [(temp1 + temp2) | 0].concat(hash);
-      hash[4] = (hash[4] + temp1) | 0;
-    }
-    for (let i = 0; i < 8; i++) hash[i] = (hash[i] + oldHash[i]) | 0;
-  }
-  for (let i = 0; i < 8; i++) {
-    for (let j = 3; j + 1; j--) {
-      const b = (hash[i] >> (j * 8)) & 255;
-      result += ((b < 16) ? 0 : '') + b.toString(16);
-    }
-  }
-  return result;
+  });
+  if (!res.ok) return null;
+  try { return await res.json(); } catch (e) { return null; }
 }
 
 function showLogin() {
@@ -2820,6 +2811,7 @@ async function enterApp() {
 
 function handleLogout() {
   sessionStorage.removeItem(AUTH_SESSION_KEY);
+  authToken = null;
   location.reload();
 }
 
@@ -2831,10 +2823,12 @@ document.getElementById('loginForm').addEventListener('submit', async e => {
   const pass = document.getElementById('loginPass').value;
   btn.disabled = true;
   btn.textContent = '验证中…';
+  errBox.textContent = '⚠️ 账号或密码错误';
   try {
-    const [uHash, pHash] = await Promise.all([sha256(user), sha256(pass)]);
-    if (uHash === AUTH_USER_HASH && pHash === AUTH_PASS_HASH) {
-      sessionStorage.setItem(AUTH_SESSION_KEY, '1');
+    const result = await signInWithPassword(user, pass);
+    if (result.ok) {
+      authToken = result.token;
+      sessionStorage.setItem(AUTH_SESSION_KEY, result.token);
       errBox.classList.remove('show');
       document.getElementById('loginPass').value = '';
       enterApp();
@@ -2844,7 +2838,7 @@ document.getElementById('loginForm').addEventListener('submit', async e => {
       document.getElementById('loginPass').focus();
     }
   } catch (err) {
-    errBox.textContent = '⚠️ 验证失败，请稍后重试';
+    errBox.textContent = '⚠️ 无法连接认证服务，请检查网络后重试';
     errBox.classList.add('show');
   } finally {
     btn.disabled = false;
@@ -2852,12 +2846,19 @@ document.getElementById('loginForm').addEventListener('submit', async e => {
   }
 });
 
-// 页面加载：已在本会话登录过则直接进入，否则显示登录页
-if (sessionStorage.getItem(AUTH_SESSION_KEY) === '1') {
-  enterApp();
-} else {
-  showLogin();
-}
+// 页面加载：校验本会话保存的 token，有效则直接进入，否则显示登录页
+(async function bootstrapAuth() {
+  const saved = sessionStorage.getItem(AUTH_SESSION_KEY);
+  if (!saved) { showLogin(); return; }
+  const user = await verifyToken(saved);
+  if (user) {
+    authToken = saved;
+    enterApp();
+  } else {
+    sessionStorage.removeItem(AUTH_SESSION_KEY);
+    showLogin();
+  }
+})();
 </script>
 </body>
 </html>

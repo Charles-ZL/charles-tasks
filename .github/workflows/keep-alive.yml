@@ -5,6 +5,15 @@ name: Keep Supabase Alive
 # 官方说明：https://supabase.com/docs/guides/platform/pausing-projects
 #   "Typically a few user requests to the database each day over the previous
 #    week is enough to keep the project from being paused."
+#
+# 【重要】RLS 加固后 app_state 只接受已登录用户访问，
+#        因此本任务使用 service_role key 发起查询。
+#        service_role 会绕过 RLS，务必只放在 Actions Secrets 里，
+#        绝不能写入本文件或任何提交进仓库的内容。
+#
+# 凭据（Settings → Secrets and variables → Actions）：
+#   SUPABASE_URL     项目地址
+#   SUPABASE_KEY     service_role key（Dashboard → Project Settings → API Keys）
 
 on:
   schedule:
@@ -74,7 +83,7 @@ jobs:
             elif [ "$CODE" = "000" ]; then
               echo "::error::无法连接后端，请检查域名解析与网络。"
             elif [ "$CODE" = "401" ] || [ "$CODE" = "403" ]; then
-              echo "::error::密钥无效或权限不足（RLS），请核对 SUPABASE_KEY 与表策略。"
+              echo "::error::密钥无效或权限不足。请确认 Secret 里放的是 service_role key，而非 publishable key。"
             elif [ "$CODE" = "404" ]; then
               echo "::error::app_state 表不存在，请确认项目表结构未被改动。"
             else
